@@ -305,6 +305,7 @@ def main() -> None:
     p.add_argument("--data", type=Path, default=None, help="held-out transitions (default: data/<game>/val.npz)")
     p.add_argument("--agent", type=Path, default=None, help="only run the glitch check with this agent")
     p.add_argument("--loops", type=int, default=2)
+    p.add_argument("--device", default="auto", help="auto (cuda, then mps, then cpu), cuda, mps or cpu")
     args = p.parse_args()
     if args.agent:
         game = torch.load(args.ckpt, map_location="cpu")["config"].get("game")
@@ -317,7 +318,9 @@ def main() -> None:
         if game == "pong":
             return pong_check(args.ckpt, args.agent, args.loops)
         return glitches(args.ckpt, args.agent, args.loops)
-    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    from tinyworldformer.training.train import pick_device
+
+    dev = pick_device(args.device)
     model = load(args.ckpt).to(dev)
     ActQuant.enabled = True
     d = Transitions(args.data or Path("data") / model.g.name / "val.npz").d

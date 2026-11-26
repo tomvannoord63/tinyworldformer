@@ -18,6 +18,47 @@ from tinyworldformer.games import Game
 from tinyworldformer.training.model import ActQuant, Config, WorldModel, decode, patchify, unpatchify
 
 
+def pick_device(name: str = "auto") -> str:
+    """`auto`: CUDA, then Apple's MPS, then the CPU."""
+    if name != "auto":
+        return name
+    if torch.cuda.is_available():
+        return "cuda"
+    return "mps" if torch.backends.mps.is_available() else "cpu"
+
+
+class CompiledOrEager:
+    """`torch.compile(fn)`, falling back to plain `fn` on MPS when compiling fails.
+
+    Inductor's Metal backend can fuse more tensors into one kernel than Metal accepts as
+    arguments (Pac-Man's loss does), and the error only shows up on the first call, or on the
+    recompile when QAT switches on. Elsewhere a compile error is raised as usual."""
+
+    def __init__(self, fn, device: str):
+        self.fn, self.compiled, self.device = fn, torch.compile(fn), device
+
+    def __call__(self, *args, **kwargs):
+        if self.compiled is None:
+            return self.fn(*args, **kwargs)
+        try:
+            return self.compiled(*args, **kwargs)
+        except Exception as e:
+            if self.device != "mps":
+                raise
+            print(f"torch.compile failed on MPS ({type(e).__name__}), running eager from here")
+            self.compiled = None
+            return self.fn(*args, **kwargs)
+
+
+def check_loss(loss: float, step: int, device: str) -> None:
+    """Stop instead of training on: a cross-entropy sum is never exactly 0, and MPS reports a
+    failed command buffer (e.g. out of memory) only as a printed message, after which every
+    result is zero."""
+    if loss == 0 or not math.isfinite(loss):
+        hint = " (on MPS this usually follows a Metal out-of-memory error above)" if device == "mps" else ""
+        raise RuntimeError(f"loss is {loss} at step {step}{hint}; not saving the model")
+
+
 def to_device(paths: list[Path], device: str, max_gpu_bytes: float = 4e9) -> tuple[dict[str, torch.Tensor], str]:
     """Load and concatenate datasets; on the GPU when they fit in `max_gpu_bytes`, else they stay
     in CPU memory and each batch is copied over (Doom-lite frames are 1 KB each)."""
@@ -173,12 +214,14 @@ def main() -> None:
     p.add_argument("--noise", type=float, default=0.0,
                    help="share of input frames damaged (Doom-lite: the 3D view; Pac-Man: maze cells)")
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--device", default="auto", help="auto (cuda, then mps, then cpu), cuda, mps or cpu")
     p.add_argument("--snapshots", type=lambda s: {int(float(x)) for x in s.split(",")}, default=set(),
                    help="also keep the model at these steps (e.g. 0,100,1e3): <out>_<step>.pt")
     args = p.parse_args()
 
     torch.manual_seed(args.seed)
-    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    dev = pick_device(args.device)
+    print(f"device {dev}")
     train, game = to_device([d / "train.npz" for d in args.data], dev)
     assert args.noise == 0 or game in ("doomlite", "pacman"), "--noise is defined for Doom-lite and Pac-Man"
     val, _ = to_device([d / "val.npz" for d in args.data], dev)
@@ -195,7 +238,7 @@ def main() -> None:
         opt, lambda s: min(1, s / 500) * 0.5 * (1 + math.cos(math.pi * s / args.steps))
     )
 
-    loss_fn = torch.compile(losses)  # fuses the elementwise QAT ops: ~4x faster
+    loss_fn = CompiledOrEager(losses, dev)  # fuses the elementwise QAT ops: ~4x faster
     n, t0 = len(train["action"]), time.time()
     ActQuant.enabled = False
     for step in range(args.steps):
@@ -214,9 +257,13 @@ def main() -> None:
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
         sched.step()
+        if step % 100 == 0:
+            check_loss(loss.item(), step, dev)
         if step % 2000 == 0 or step == args.steps - 1:
             print(f"step {step} loss {loss.item():.4f} {time.time() - t0:.0f}s | {fmt(evaluate(model, val))}",
                   flush=True)
+            if dev == "mps":
+                torch.mps.empty_cache()  # evaluation's large batches would otherwise stay cached (~3 GB)
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     torch.save({"config": model.config(), "state": model.state_dict()}, args.out)
